@@ -8,10 +8,21 @@ CHANGES = ("sustained_rise", "step_stable", "spike_recovery")
 
 
 def median(a):
-    a = sorted(a)
     n = len(a)
     if n == 0:
         return 0.0
+    if n == 1:
+        return a[0]
+    if n == 2:
+        return 0.5 * (a[0] + a[1])
+    if n == 3:
+        x, y, z = a[0], a[1], a[2]
+        if x > y:
+            x, y = y, x
+        if y > z:
+            y = z
+        return x if x > y else y
+    a = sorted(a)
     return a[n // 2] if n % 2 else 0.5 * (a[n // 2 - 1] + a[n // 2])
 
 
@@ -80,14 +91,31 @@ def floor_split(v, t=None):
     if n < 10:
         return [True] * n
     lv = sorted(math.log(x) for x in v)
-    gaps = sorted(((lv[i + 1] - lv[i], i) for i in range(n - 1)), reverse=True)
-    for gap, i in gaps[:3]:
+    # Top-3 gaps by (gap, index), same selection/order as a full
+    # descending sort, without sorting all n-1 gap tuples.
+    gaps = []
+    for i in range(n - 1):
+        cand = (lv[i + 1] - lv[i], i)
+        if len(gaps) < 3:
+            gaps.append(cand)
+            gaps.sort(reverse=True)
+        elif cand > gaps[-1]:
+            gaps[-1] = cand
+            gaps.sort(reverse=True)
+
+    def med_sorted(a, lo, hi):
+        m = hi - lo
+        mid = lo + m // 2
+        return a[mid] if m % 2 else 0.5 * (a[mid - 1] + a[mid])
+
+    for gap, i in gaps:
         nlow = i + 1
         nhigh = n - nlow
         if nhigh < 8 or nlow < 2:
             continue
-        low_mad = mad(lv[:i + 1])
-        med_gap = median(lv[i + 1:]) - median(lv[:i + 1])
+        med_low = med_sorted(lv, 0, i + 1)
+        low_mad = median([abs(x - med_low) for x in lv[:i + 1]])
+        med_gap = med_sorted(lv, i + 1, n) - med_low
         ok = med_gap >= math.log(3.5) and (
             (gap >= math.log(2.0) and low_mad <= 0.22 and nlow >= 3) or
             (gap >= math.log(4.0) and low_mad <= 0.22))
@@ -411,61 +439,70 @@ class Fits:
             if bt[k] - bt[0] < 10 or bt[-1] - bt[k] < 14:
                 continue
             s1, m1 = self.seg_mean(0, k)
-            xs = [bt[i] - bt[k] for i in range(k, n)]
-            ys = [bl[i] - m1 for i in range(k, n)]
-            sxx = sum(x * x for x in xs)
+            bk = bt[k]
+            # Single pass for all polynomial sums (SSEs via LS identities
+            # syy - beta'X'y, so no second pass over the segment).
+            sxx = sxy = sx2 = sx3 = t2 = syy = 0.0
+            for i in range(k, n):
+                x = bt[i] - bk
+                y = bl[i] - m1
+                x2 = x * x
+                sxx += x2
+                sxy += x * y
+                sx2 += x2 * x
+                sx3 += x2 * x2
+                t2 += x2 * y
+                syy += y * y
             if sxx <= 0:
                 continue
-            sxy = sum(x * y for x, y in zip(xs, ys))
+            T = bt[-1] - bk
             sl = sxy / sxx
             if sl > 0:
-                s2 = sum((y - sl * x) ** 2 for x, y in zip(xs, ys))
-                s = s1 + s2
+                s = s1 + max(syy - sl * sxy, 0.0)
                 if "lin" not in out or s < out["lin"][0]:
                     out["lin"] = (s, k, m1, sl)
-            sx2 = sum(x ** 3 for x in xs)
-            sx3 = sum(x ** 4 for x in xs)
-            t1 = sxy
-            t2 = sum(x * x * y for x, y in zip(xs, ys))
             det = sxx * sx3 - sx2 * sx2
             if abs(det) > 1e-12:
-                b = (t1 * sx3 - t2 * sx2) / det
-                c = (sxx * t2 - sx2 * t1) / det
-                end_slope = b + 2 * c * xs[-1]
-                if end_slope > 0 and b + c * xs[-1] > 0:
-                    s2 = sum((y - (b * x + c * x * x)) ** 2 for x, y in zip(xs, ys))
-                    s = s1 + s2
+                b = (sxy * sx3 - t2 * sx2) / det
+                c = (sxx * t2 - sx2 * sxy) / det
+                end_slope = b + 2 * c * T
+                if end_slope > 0 and b + c * T > 0:
+                    s = s1 + max(syy - (b * sxy + c * t2), 0.0)
                     if "quad" not in out or s < out["quad"][0]:
                         out["quad"] = (s, k, m1, b, c)
             for tau in (4.0, 10.0, 25.0):
-                phi = [math.log1p(x / tau) for x in xs]
-                spp = sum(p * p for p in phi)
+                spp = spy = 0.0
+                for i in range(k, n):
+                    p = math.log1p((bt[i] - bk) / tau)
+                    spp += p * p
+                    spy += p * (bl[i] - m1)
                 if spp <= 0:
                     continue
-                A = sum(p * y for p, y in zip(phi, ys)) / spp
+                A = spy / spp
                 if A <= 0:
                     continue
-                s2 = sum((y - A * p) ** 2 for p, y in zip(phi, ys))
-                s = s1 + s2
+                s = s1 + max(syy - A * spy, 0.0)
                 if "log" not in out or s < out["log"][0]:
                     out["log"] = (s, k, m1, A, tau)
-            T = xs[-1]
             if T > 20:
                 tk = 0.45 * T
-                b1 = [min(x, tk) for x in xs]
-                b2 = [max(0.0, x - tk) for x in xs]
-                s11 = sum(x * x for x in b1)
-                s12 = sum(x * y for x, y in zip(b1, b2))
-                s22 = sum(x * x for x in b2)
-                u1 = sum(x * y for x, y in zip(b1, ys))
-                u2 = sum(x * y for x, y in zip(b2, ys))
+                s11 = s12 = s22 = u1 = u2 = 0.0
+                for i in range(k, n):
+                    x = bt[i] - bk
+                    y = bl[i] - m1
+                    b1 = x if x < tk else tk
+                    b2 = x - tk if x > tk else 0.0
+                    s11 += b1 * b1
+                    s12 += b1 * b2
+                    s22 += b2 * b2
+                    u1 += b1 * y
+                    u2 += b2 * y
                 det2 = s11 * s22 - s12 * s12
                 if abs(det2) > 1e-12:
                     s1v = (u1 * s22 - u2 * s12) / det2
                     s2v = (s11 * u2 - s12 * u1) / det2
                     if s1v > 0 and s2v > 0:
-                        s2 = sum((y - (s1v * a + s2v * b)) ** 2 for a, b, y in zip(b1, b2, ys))
-                        s = s1 + s2
+                        s = s1 + max(syy - (s1v * u1 + s2v * u2), 0.0)
                         den = s22 - s12 * s12 / s11 if s11 > 0 else 0.0
                         se_s2 = self.sigma / math.sqrt(den) if den > 0 else 1e9
                         if "two" not in out or s < out["two"][0]:
@@ -849,6 +886,47 @@ def refine_step(ct, lv, ons0, m1, m2):
             dur += 2.0 if dur < 20 else 5.0
         t1 += 0.5
     ramp_scored = sorted(ramp_by_t1.items())
+    # creep-step model: y = a + b1*clip((t-t1)/(s-t1), 0, 1) + b2*1{t > s}
+    # A shallow pre-rise "creep" (pre-onset wander) followed by the main
+    # jump at s. Without it, the ramp model absorbs the creep into its
+    # slope and reads the onset at the creep's start, days before the
+    # jump. Onset here is s; the model is only used when the jump carries
+    # at least half the total rise, so true ramps keep the ramp readout.
+    cs_by_s = {}
+    for s in range(max(3, s_lo), min(n - 2, s_hi)):
+        s_t = 0.5 * (xs[s - 1] + xs[s])
+        cnt_p = n - s
+        s2y = Py[n] - Py[s]
+        t1 = max(xs[0], s_t - 32.0)
+        while t1 <= s_t - 2.5:
+            i1 = bisect.bisect_right(xs, t1)
+            if i1 >= 3 and s - i1 >= 2:
+                D = s_t - t1
+                cnt_m = s - i1
+                st_m = Pt[s] - Pt[i1]
+                st2_m = Pt2[s] - Pt2[i1]
+                sy_m = Py[s] - Py[i1]
+                sty_m = Pty[s] - Pty[i1]
+                s1_m = (st_m - cnt_m * t1) / D
+                s11_m = (st2_m - 2 * t1 * st_m + cnt_m * t1 * t1) / (D * D)
+                s1y_m = (sty_m - t1 * sy_m) / D
+                S1 = s1_m + cnt_p
+                S11 = s11_m + cnt_p
+                S12 = float(cnt_p)
+                S1y = s1y_m + s2y
+                G = [[float(n), S1, float(cnt_p)],
+                     [S1, S11, S12],
+                     [float(cnt_p), S12, float(cnt_p)]]
+                sol = _solve_lin(G, [Sy, S1y, s2y])
+                if sol is not None:
+                    a_c, b1, b2 = sol
+                    if b2 > 0.02 and b1 > -0.02 and b1 + b2 > 0.05:
+                        sse = Syy - (a_c * Sy + b1 * S1y + b2 * s2y)
+                        sc = bic(max(sse, 0.0), 5)
+                        if s_t not in cs_by_s or sc < cs_by_s[s_t][0]:
+                            cs_by_s[s_t] = (sc, b1, b2)
+            t1 += 1.0
+    cs_scored = sorted((tt, vv[0]) for tt, vv in cs_by_s.items())
 
     def post_mean(scored):
         if not scored:
@@ -866,8 +944,23 @@ def refine_step(ct, lv, ons0, m1, m2):
 
     on_step, sc_step = post_mean(step_scored)
     on_ramp, sc_ramp = post_mean(ramp_scored)
+    on_cs, sc_cs = post_mean(cs_scored)
+    jumpfrac = 0.0
+    if cs_by_s:
+        _, b1_best, b2_best = min(cs_by_s.values(), key=lambda vv: vv[0])
+        if b1_best + b2_best > 0:
+            jumpfrac = b2_best / (b1_best + b2_best)
     on = None
-    if on_ramp is not None and (sc_step is None or sc_ramp < sc_step - 2.0):
+    # The margin scales with the window count: creep-step must cut the
+    # ramp's SSE by roughly a quarter or more, not merely win on BIC.
+    # A true ramp with a noisy second half can win a few BIC points by
+    # absorbing the asymmetry into a jump; dev-4-style creep (wander
+    # rising to half the step height before the jump) wins by far more.
+    if (on_cs is not None and jumpfrac >= 0.4
+            and (sc_ramp is None or sc_cs < sc_ramp - max(10.0, 0.25 * n))
+            and (sc_step is None or sc_cs < sc_step + 4.0)):
+        on = on_cs
+    elif on_ramp is not None and (sc_step is None or sc_ramp < sc_step - 2.0):
         on = on_ramp
     elif on_step is not None:
         on = on_step
@@ -1025,94 +1118,99 @@ class _GLSPrep:
         self.g0 = self.Z[0][n] - self.W[0][n]
 
     def tau_sums(self, tau):
-        """Shared per-tau sums: (k, mono[5], cross[3][3], rho2[5], gz[3])."""
+        """Shared per-tau sums: (k, mono[5], cross[3][3], rho2[5], gz[3]).
+
+        Binomial expansions of (t-tau)^m range sums, written out explicitly
+        (this runs thousands of times per case; loop overhead dominated)."""
         cached = self._ts_cache.get(tau)
         if cached is not None:
             return cached
         n = self.n
         k = bisect.bisect_right(self.xs, tau)
-        nt = -tau
-        nt2 = nt * nt
-        ntp = (1.0, nt, nt2, nt2 * nt, nt2 * nt2)
+        k1 = k + 1
         T = self.T
         C = self.C
         D = self.D
         Z = self.Z
         W = self.W
-        k1 = k + 1
-        B = _BINOML
-        mono = []
-        for m in range(5):
-            s = 0.0
-            Bm = B[m]
-            for j in range(m + 1):
-                s += Bm[j] * ntp[m - j] * (T[j][n] - T[j][k])
-            mono.append(s)
-        cross = [[0.0] * 3 for _ in range(3)]
-        for a in range(3):
-            Ba = B[a]
-            for b in range(3):
-                Bb = B[b]
-                s = 0.0
-                for j in range(a + 1):
-                    ca = Ba[j] * ntp[a - j]
-                    Cj = C[j]
-                    for l in range(b + 1):
-                        s += ca * Bb[l] * ntp[b - l] * (Cj[l][n] - Cj[l][k1])
-                cross[a][b] = s
-        rho2 = []
-        for m in range(5):
-            s = 0.0
-            Bm = B[m]
-            for j in range(m + 1):
-                s += Bm[j] * ntp[m - j] * (D[j][n] - D[j][k1])
-            rho2.append(s)
-        gz = [self.g0]
-        for a in (1, 2):
-            Ba = B[a]
-            s = 0.0
-            for j in range(a + 1):
-                s += Ba[j] * ntp[a - j] * (
-                    (Z[j][n] - Z[j][k]) - (W[j][n] - W[j][k1]))
-            gz.append(s)
+        t2 = tau * tau
+        t3 = t2 * tau
+        t4 = t2 * t2
+        dT0 = T[0][n] - T[0][k]
+        dT1 = T[1][n] - T[1][k]
+        dT2 = T[2][n] - T[2][k]
+        dT3 = T[3][n] - T[3][k]
+        dT4 = T[4][n] - T[4][k]
+        mono = [dT0,
+                dT1 - tau * dT0,
+                dT2 - 2 * tau * dT1 + t2 * dT0,
+                dT3 - 3 * tau * dT2 + 3 * t2 * dT1 - t3 * dT0,
+                dT4 - 4 * tau * dT3 + 6 * t2 * dT2 - 4 * t3 * dT1 + t4 * dT0]
+        dD0 = D[0][n] - D[0][k1]
+        dD1 = D[1][n] - D[1][k1]
+        dD2 = D[2][n] - D[2][k1]
+        dD3 = D[3][n] - D[3][k1]
+        dD4 = D[4][n] - D[4][k1]
+        rho2 = [dD0,
+                dD1 - tau * dD0,
+                dD2 - 2 * tau * dD1 + t2 * dD0,
+                dD3 - 3 * tau * dD2 + 3 * t2 * dD1 - t3 * dD0,
+                dD4 - 4 * tau * dD3 + 6 * t2 * dD2 - 4 * t3 * dD1 + t4 * dD0]
+        c00 = C[0][0][n] - C[0][0][k1]
+        c01 = C[0][1][n] - C[0][1][k1]
+        c02 = C[0][2][n] - C[0][2][k1]
+        c10 = C[1][0][n] - C[1][0][k1]
+        c11 = C[1][1][n] - C[1][1][k1]
+        c12 = C[1][2][n] - C[1][2][k1]
+        c20 = C[2][0][n] - C[2][0][k1]
+        c21 = C[2][1][n] - C[2][1][k1]
+        c22 = C[2][2][n] - C[2][2][k1]
+        cross = [[c00,
+                  c01 - tau * c00,
+                  c02 - 2 * tau * c01 + t2 * c00],
+                 [c10 - tau * c00,
+                  c11 - tau * c10 - tau * c01 + t2 * c00,
+                  c12 - 2 * tau * c11 + t2 * c10 - tau * c02 + 2 * t2 * c01 - t3 * c00],
+                 [c20 - 2 * tau * c10 + t2 * c00,
+                  c21 - tau * c20 - 2 * tau * c11 + 2 * t2 * c10 + t2 * c01 - t3 * c00,
+                  c22 - 2 * tau * c21 + t2 * c20 - 2 * tau * c12 + 4 * t2 * c11
+                  - 2 * t3 * c10 + t2 * c02 - 2 * t3 * c01 + t4 * c00]]
+        zw0 = (Z[0][n] - Z[0][k]) - (W[0][n] - W[0][k1])
+        zw1 = (Z[1][n] - Z[1][k]) - (W[1][n] - W[1][k1])
+        zw2 = (Z[2][n] - Z[2][k]) - (W[2][n] - W[2][k1])
+        gz = [self.g0, zw1 - tau * zw0, zw2 - 2 * tau * zw1 + t2 * zw0]
         out = (k, mono, cross, rho2, gz)
         self._ts_cache[tau] = out
         return out
 
-    def gram_from(self, S, tau, degs):
+    def _g01(self, S, tau):
+        """Gram entries (G00, G01, G11) for basis (1, (t-tau)+)."""
         k, mono, cross, rho2, gz = S
-        nb = len(degs)
-        G = [[0.0] * nb for _ in range(nb)]
-        dk = self.xs[k] - tau if k < self.n else 0.0
-        rk = self.rho_i[k] if k < self.n else 0.0
-        for ai in range(nb):
-            for bi in range(ai, nb):
-                a, b = degs[ai], degs[bi]
-                if a == 0 and b == 0:
-                    v = self.G00
-                elif a == 0:
-                    v = mono[b] - cross[0][b] - cross[b][0] + rho2[b] - rk * dk ** b
-                else:
-                    v = mono[a + b] - cross[a][b] - cross[b][a] + rho2[a + b]
-                G[ai][bi] = v
-                G[bi][ai] = v
-        return G
+        if k < self.n:
+            dk = self.xs[k] - tau
+            rk = self.rho_i[k]
+        else:
+            dk = 0.0
+            rk = 0.0
+        v01 = mono[1] - cross[0][1] - cross[1][0] + rho2[1] - rk * dk
+        v11 = mono[2] - 2 * cross[1][1] + rho2[2]
+        return self.G00, v01, v11
 
     def hinge_gram(self, S, tau, tk):
         """Gram/g for basis (1, min(x,tk), (x-tk)+), x=(t-tau)+."""
         S2 = self.tau_sums(tau + tk)
         k2, mono2, cross2, rho22, gz2 = S2
-        Gx = self.gram_from(S, tau, [0, 1])
-        G2 = self.gram_from(S2, tau + tk, [0, 1])
+        g00, gx01, gx11 = self._g01(S, tau)
+        _, g201, g211 = self._g01(S2, tau + tk)
         Gx2 = ((mono2[2] + tk * mono2[1])
                - (cross2[1][1] + tk * cross2[0][1])
                - (cross2[1][1] + tk * cross2[1][0])
                + (rho22[2] + tk * rho22[1]))
         if k2 < self.n:
             Gx2 -= self.rho_i[k2] * (self.xs[k2 - 1] - tau) * (self.xs[k2] - tau - tk)
-        G = [[Gx[0][0], Gx[0][1] - G2[0][1], G2[0][1]],
-             [Gx[0][1] - G2[0][1], Gx[1][1] - 2 * Gx2 + G2[1][1], Gx2 - G2[1][1]],
-             [G2[0][1], Gx2 - G2[1][1], G2[1][1]]]
+        G = [[g00, gx01 - g201, g201],
+             [gx01 - g201, gx11 - 2 * Gx2 + g211, Gx2 - g211],
+             [g201, Gx2 - g211, g211]]
         g = [self.g0, S[4][1] - gz2[1], gz2[1]]
         return G, g, k2
 
@@ -1142,9 +1240,27 @@ def _poly_fit(prep, tau, fam, S=None):
         if R <= 0.02 or beta[1] * tk < 0.10 * R:
             return None
     else:
-        degs = [0, 1] if fam == "lin" else [0, 1, 2] if fam == "quad" else [0, 2]
-        G = prep.gram_from(S, tau, degs)
-        g = [S[4][d] for d in degs]
+        k_, mono, cross, rho2, gz = S
+        if k_ < n:
+            dk = xs[k_] - tau
+            rk = prep.rho_i[k_]
+        else:
+            dk = 0.0
+            rk = 0.0
+        g00, v01, v11 = prep._g01(S, tau)
+        if fam == "lin":
+            G = [[g00, v01], [v01, v11]]
+            g = [gz[0], gz[1]]
+        else:
+            v02 = mono[2] - cross[0][2] - cross[2][0] + rho2[2] - rk * dk * dk
+            v22 = mono[4] - 2 * cross[2][2] + rho2[4]
+            if fam == "sq":
+                G = [[g00, v02], [v02, v22]]
+                g = [gz[0], gz[2]]
+            else:  # quad
+                v12 = mono[3] - cross[1][2] - cross[2][1] + rho2[3]
+                G = [[g00, v01, v02], [v01, v11, v12], [v02, v12, v22]]
+                g = [gz[0], gz[1], gz[2]]
         beta = _solve_lin(G, g)
         if beta is None:
             return None
@@ -1200,12 +1316,16 @@ def _direct_fit(prep, tau, fam):
     G01 = 0.0
     G11 = 0.0
     g1 = 0.0
+    # Points at or before tau have phi = 0 and contribute nothing (the
+    # whitened phi is 0 there too, since the previous phi is 0), so the
+    # sums start at index k.
     prev_phi = 0.0
+    sqrt = math.sqrt
     if fam == "pow15":
-        fT = T ** 1.5
-        for i in range(n):
+        fT = T * sqrt(T)
+        for i in range(k, n):
             x = xs[i] - tau
-            ph = x ** 1.5 if x > 0 else 0.0
+            ph = x * sqrt(x)
             if i == 0:
                 phit = ph
                 phit0 = 1.0
@@ -1221,9 +1341,9 @@ def _direct_fit(prep, tau, fam):
         lag = float(fam[3:])
         fT = math.log1p(T / lag)
         log1p = math.log1p
-        for i in range(n):
+        for i in range(k, n):
             x = xs[i] - tau
-            ph = log1p(x / lag) if x > 0 else 0.0
+            ph = log1p(x / lag)
             if i == 0:
                 phit = ph
                 phit0 = 1.0
@@ -1538,14 +1658,14 @@ def refine_rise(ct, lv, ons0, info=None):
     while t <= bt[-1] - 14:
         taus.append(t)
         t += step_a
-    sm_, sl_, sa_, _ = _rise_grid(bt, bl, prep_a, taus, _KAPPA, True)
+    sm_, sl_, sa_, _ = _rise_grid(bt, bl, prep_a, taus, _KAPPA, span <= 600)
     on_a, arg_a, _ = _joint_mean(sm_, sl_, sa_, _TEMP_DIV)
     if on_a is None or arg_a[4] < 0.10:
         return ons0
-    # ---- stage B: GLS grid on raw points (strided to <=500) ----
+    # ---- stage B: GLS grid on raw points (strided to <=350) ----
     rho = _est_rho(ct, sm, arg_a)
-    if n > 500:
-        st = (n + 499) // 500
+    if n > 350:
+        st = (n + 349) // 350
         bx = ct[::st]
         by = sm[::st]
     else:
@@ -1553,11 +1673,18 @@ def refine_rise(ct, lv, ons0, info=None):
     prep_b = _GLSPrep(bx, by, rho)
     taus_b = []
     t = bx[0] + 8
+    # Cap the grid at ~350 taus on long spans: a fixed 0.5-day step makes
+    # stage B quadratic in span and blows the per-case time limit. Stage C
+    # refits locally at 0.5-day resolution over a window widened with the
+    # coarse step, so onset precision is preserved. Spans up to 600 days
+    # keep the original 0.5-day step unchanged.
+    span_b = bx[-1] - bx[0]
+    step_b = 0.5 if span_b <= 600 else span_b / 350.0
     while t <= bx[-1] - 14:
         taus_b.append(t)
-        t += 0.5
+        t += step_b
     sm_b, sl_b, sa_b, accel_b = _rise_grid(bx, by, prep_b, taus_b, _KAPPA, True,
-                                           direct_stride=2 if len(bx) <= 300 else 3)
+                                           direct_stride=2 if len(bx) <= 300 else (3 if span_b <= 600 else 4))
     on_b, arg_b, _ = _joint_mean(sm_b, sl_b, sa_b, _TEMP_DIV)
     if on_b is None:
         return on_a
@@ -1567,21 +1694,24 @@ def refine_rise(ct, lv, ons0, info=None):
         si = bisect.bisect_left(ct, on - 40)
         xs2 = ct[si:]
         ys2 = sm[si:]
-        if len(xs2) > 600:
-            st = (len(xs2) + 599) // 600
+        cap_c = 600 if step_b <= 0.5 else 400
+        if len(xs2) > cap_c:
+            st = (len(xs2) + cap_c - 1) // cap_c
             xs2 = xs2[::st]
             ys2 = ys2[::st]
         if len(xs2) >= 20:
             prep_c = _GLSPrep(xs2, ys2, rho)
-            lo_c = max(xs2[0] + 6, on - 14)
-            hi_c = min(xs2[-1] - 12, on + 14)
+            win_c = max(14.0, 3.0 * step_b)
+            lo_c = max(xs2[0] + 6, on - win_c)
+            hi_c = min(xs2[-1] - 12, on + win_c)
             if hi_c > lo_c:
                 taus_c = []
                 t = lo_c
                 while t <= hi_c:
                     taus_c.append(t)
                     t += 0.5
-                sm_c, sl_c, sa_c, _ = _rise_grid(xs2, ys2, prep_c, taus_c, _KAPPA, True)
+                sm_c, sl_c, sa_c, _ = _rise_grid(xs2, ys2, prep_c, taus_c, _KAPPA, True,
+                                                 direct_stride=1 if step_b <= 0.5 else 2)
                 on_c, _, _ = _joint_mean(sm_c, sl_c, sa_c, _TEMP_DIV)
                 if on_c is not None:
                     on = on_c
