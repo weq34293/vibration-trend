@@ -547,7 +547,11 @@ def shape_candidates(F):
             peak = max(peak, sum(bl[lo:hi]) / (hi - lo))
         ratio = (m3 - m1) / max(peak - m1, elev) if elev > 0 else 1.0
         pre_high = sum(1 for i in range(k1) if bl[i] > m1 + 0.5 * elev) / max(k1, 1)
-        if peak - m1 >= 0.26 and pre_high <= 0.15 and F.clear(peak - m1, k1, k2 - k1, mult=3.0) and peak - m3 >= 0.22 and drop >= 0.12:
+        bdiff = sorted(bt[i + 1] - bt[i] for i in range(len(bt) - 1))
+        med_diff = bdiff[len(bdiff) // 2] if bdiff else 1.0
+        gap_before = k1 > 0 and bt[k1] - bt[k1 - 1] > max(6.0, 3.0 * med_diff)
+        restart_bump = gap_before and bt[k2] - bt[k1] <= 9
+        if not restart_bump and peak - m1 >= 0.22 and pre_high <= 0.15 and F.clear(peak - m1, k1, k2 - k1, mult=2.8) and peak - m3 >= 0.18 and drop >= 0.10:
             thr_e = m1 + 0.7 * elev
             outside = [i for i in range(n) if (i < k1 or i >= k2) and bl[i] > thr_e]
             clusters, cur = [], []
@@ -570,7 +574,8 @@ def shape_candidates(F):
                 plateau_held = climb_p < max(0.3 * (m3 - m1), 0.12) or sl_p < 2.5 * se_p
                 post_q75 = quantile(bl[k2:n], 0.75) if n > k2 else m3
                 narrow_bump = bt[k2] - bt[k1] < 3 and ratio > 0.2
-                if F.clear(m3 - m1, k1, n - k2, mult=4.0) and plateau_held and (post_q75 >= m1 + 0.5 * (peak - m1) or narrow_bump):
+                long_elev = bt[k2] - bt[k1] >= 6 and ratio <= 0.55
+                if not long_elev and F.clear(m3 - m1, k1, n - k2, mult=4.0) and plateau_held and (post_q75 >= m1 + 0.5 * (peak - m1) or narrow_bump):
                     cands.append(("step_stable", F.bic(s, 5), bt[k1],
                                   {"m1": m1, "m2": m3, "k": k1, "k2": k2, "overshoot": True}))
                 elif ratio <= 0.62:
@@ -635,14 +640,14 @@ def pick_candidate(F, cands):
         return None
     cands.sort(key=lambda c: c[1])
     best = cands[0]
-    if best[1] > F.bic(F.total, 1) - 12:
+    if best[1] > F.bic(F.total, 1) - 9:
         return None
     bt, n = F.bt, F.n
     ons0 = best[2]
     a = bisect.bisect_left(bt, bt[-1] - max(0.4 * (bt[-1] - ons0), 12.0))
     a = max(a, bisect.bisect_left(bt, ons0 + 2))
     sl, se = F.end_slope(a, n)
-    decisive = n - a >= 4 and sl >= 2.2 * se and sl * (bt[-1] - bt[a]) >= 0.07
+    decisive = n - a >= 4 and sl >= 2.0 * se and sl * (bt[-1] - bt[a]) >= 0.05
     if best[0] == "step_stable":
         k0 = best[3]["k"]
         shift = best[3]["m2"] - best[3]["m1"]
@@ -706,16 +711,16 @@ def rule_c_check(at, av, ct, cv):
         if lv[j] > thr:
             cnt += 1
             j -= 1
-        elif dips == 0 and cnt >= 1 and j >= 1 and lv[j - 1] > thr:
+        elif dips < 2 and cnt >= 1 and j >= 1 and lv[j - 1] > thr:
             dips += 1
             j -= 1
         else:
             break
-    if not (2 <= cnt <= 6) or j < 4 or n - 1 - j > 7:
+    if not (2 <= cnt <= 6) or j < 4 or n - 1 - j > 9:
         return "none", None
     if cnt == 6 and ct[-1] - ct[j + 1] > 8:
         return "none", None
-    if median(lv[j + 1:]) < base + 0.20:
+    if median(lv[j + 1:]) < base + 0.15:
         return "none", None
     first_elev_t = ct[j + 1]
     pre = [a for a in at if a < first_elev_t]
@@ -760,359 +765,970 @@ def rule_c_check(at, av, ct, cv):
     return "C", None
 
 
-def _trimmed_sse(xs, ys, pred):
-    res = [y - p for y, p in zip(ys, pred)]
-    n = len(res)
-    if n < 8:
-        return sum(r * r for r in res)
-    sub = res[::3] if n > 120 else res
-    sd = 1.4826 * mad(sub) or 0.05
-    cap = (3.5 * sd) ** 2
-    tot = 0.0
-    for r in res:
-        q = r * r
-        tot += q if q < cap else cap
-    return tot
-
-
-def _crossing_onset(ct, lv, base, shift, lo_t, hi_t, frac=0.35):
-    rm = [median(lv[max(0, i - 1):i + 2]) for i in range(len(lv))]
-    thr = base + frac * shift
-    persist = base + 0.55 * shift
-    i0 = bisect.bisect_left(ct, lo_t)
-    i1 = bisect.bisect_right(ct, hi_t)
-    for i in range(i0, i1):
-        if rm[i] <= thr:
-            continue
-        j10 = bisect.bisect_right(ct, ct[i] + 10, i)
-        j22 = bisect.bisect_right(ct, ct[i] + 22, i)
-        w1 = rm[i:j10]
-        w2 = rm[j10:j22]
-        if w1 and median(w1) > persist and (not w2 or median(w2) > persist):
-            return ct[i]
-    return None
-
-
 def refine_step(ct, lv, ons0, m1, m2):
     lo = bisect.bisect_left(ct, ons0 - 35)
     hi = bisect.bisect_right(ct, ons0 + 45)
     xs, ys = ct[lo:hi], lv[lo:hi]
     if len(xs) < 8:
         return ons0
-    pre = [y for x, y in zip(xs, ys) if x < ons0 - 2]
-    post = [y for x, y in zip(xs, ys) if x > ons0 + 8]
-    base = median(pre) if len(pre) >= 3 else m1
-    plat = median(post) if len(post) >= 3 else m2
-    shift = plat - base
-    if shift <= 0.03:
-        base, plat, shift = m1, m2, m2 - m1
-    best = None
-    s_lo = bisect.bisect_left(xs, ons0 - 18)
-    s_hi = bisect.bisect_right(xs, ons0 + 18)
-    for s in range(max(3, s_lo), min(len(xs) - 2, s_hi)):
-        a, b = ys[:s], ys[s:]
-        ma, mb = sum(a) / len(a), sum(b) / len(b)
-        if mb <= ma:
+    sm = [median(ys[max(0, i - 1):i + 2]) for i in range(len(ys))]
+    n = len(xs)
+    # prefix sums for joint LS fits: y = a + b * phi(t)
+    Pt = [0.0] * (n + 1)
+    Pt2 = [0.0] * (n + 1)
+    Py = [0.0] * (n + 1)
+    Pty = [0.0] * (n + 1)
+    Pyy = [0.0] * (n + 1)
+    for i in range(n):
+        Pt[i + 1] = Pt[i] + xs[i]
+        Pt2[i + 1] = Pt2[i] + xs[i] * xs[i]
+        Py[i + 1] = Py[i] + sm[i]
+        Pty[i + 1] = Pty[i] + xs[i] * sm[i]
+        Pyy[i + 1] = Pyy[i] + sm[i] * sm[i]
+    Sy = Py[n]
+    Syy = Pyy[n]
+
+    def fit_phi(sphi, sphiphi, sphiy):
+        # returns (sse, a, b) for y = a + b*phi given phi sums
+        det = n * sphiphi - sphi * sphi
+        if det <= 1e-12:
+            return None
+        b = (n * sphiy - sphi * Sy) / det
+        a = (Sy - b * sphi) / n
+        sse = Syy - 2 * a * Sy - 2 * b * sphiy + n * a * a + 2 * a * b * sphi + b * b * sphiphi
+        return max(sse, 0.0), a, b
+
+    def bic(sse, p):
+        return n * math.log(max(sse, 1e-12) / n) + p * math.log(max(n, 3))
+
+    # step model: phi = 1{t > s}; onset candidates are split midpoints
+    step_scored = []
+    step_ab = None
+    s_lo = bisect.bisect_left(xs, ons0 - 20)
+    s_hi = bisect.bisect_right(xs, ons0 + 20)
+    for s in range(max(3, s_lo), min(n - 2, s_hi)):
+        sphi = float(n - s)
+        sphiy = Py[n] - Py[s]
+        f = fit_phi(sphi, sphi, sphiy)
+        if f is None or f[2] <= 0.02:
             continue
-        pred = [ma] * s + [mb] * (len(ys) - s)
-        sse = _trimmed_sse(xs, ys, pred)
-        if best is None or sse < best[0]:
-            best = (sse, 0.5 * (xs[s - 1] + xs[s]))
-    step_sse, step_on = best if best else (1e18, ons0)
-    best_r = None
-    for t1 in [x for x in xs if ons0 - 30 <= x <= ons0 + 10]:
-        pre_r = [y for x, y in zip(xs, ys) if x <= t1]
-        if len(pre_r) < 3:
+        sc_s = bic(f[0], 3)
+        step_scored.append((0.5 * (xs[s - 1] + xs[s]), sc_s))
+        if step_ab is None or sc_s < step_ab[0]:
+            step_ab = (sc_s, f[1], f[2])
+    # ramp model: phi = clip((t-t1)/(t2-t1), 0, 1)
+    ramp_by_t1 = {}
+    t1 = ons0 - 22
+    while t1 <= ons0 + 12:
+        i1 = bisect.bisect_right(xs, t1)
+        dur = 3.0
+        while dur <= 60.0:
+            t2 = t1 + dur
+            if t2 > ons0 + 48:
+                break
+            i2 = bisect.bisect_right(xs, t2)
+            if i1 >= 3 and n - i2 >= 3:
+                # sums over mid segment [i1, i2): phi=(t-t1)/dur
+                cnt_m = i2 - i1
+                st_m = Pt[i2] - Pt[i1]
+                st2_m = Pt2[i2] - Pt2[i1]
+                sy_m = Py[i2] - Py[i1]
+                sty_m = Pty[i2] - Pty[i1]
+                sphi_m = (st_m - cnt_m * t1) / dur
+                sphiphi_m = (st2_m - 2 * t1 * st_m + cnt_m * t1 * t1) / (dur * dur)
+                sphiy_m = (sty_m - t1 * sy_m) / dur
+                cnt_p = n - i2
+                sphi = sphi_m + cnt_p
+                sphiphi = sphiphi_m + cnt_p
+                sphiy = sphiy_m + (Py[n] - Py[i2])
+                f = fit_phi(sphi, sphiphi, sphiy)
+                if f is not None and f[2] > 0.02:
+                    sc = bic(f[0], 4)
+                    if t1 not in ramp_by_t1 or sc < ramp_by_t1[t1]:
+                        ramp_by_t1[t1] = sc
+            dur += 2.0 if dur < 20 else 5.0
+        t1 += 0.5
+    ramp_scored = sorted(ramp_by_t1.items())
+
+    def post_mean(scored):
+        if not scored:
+            return None, None
+        smin = min(s for _, s in scored)
+        num = 0.0
+        den = 0.0
+        for t, s in scored:
+            w = math.exp(-(s - smin) / 2.0)
+            if w < 1e-4:
+                continue
+            num += w * t
+            den += w
+        return (num / den if den > 0 else None), smin
+
+    on_step, sc_step = post_mean(step_scored)
+    on_ramp, sc_ramp = post_mean(ramp_scored)
+    on = None
+    if on_ramp is not None and (sc_step is None or sc_ramp < sc_step - 2.0):
+        on = on_ramp
+    elif on_step is not None:
+        on = on_step
+    if on is None:
+        return ons0
+    if step_ab is not None:
+        _, a_s, b_s = step_ab
+        if b_s > 0.05:
+            post = [sm[i] for i in range(n) if on + 18 <= xs[i] <= on + 48]
+            early = [sm[i] for i in range(n) if on - 2 <= xs[i] <= on + 18]
+            if len(post) >= 3 and early and max(early) > median(post) + 0.3 * b_s:
+                lvl = a_s + 0.5 * b_s
+                for i in range(n):
+                    if xs[i] < on - 18:
+                        continue
+                    if xs[i] > on + 6:
+                        break
+                    if sm[i] >= lvl and (i + 2 >= n or sm[i + 2] >= a_s + 0.3 * b_s):
+                        return xs[i]
+    return on
+
+
+# --- GLS rise-onset estimator (rebuilt after VM swap; prefix-sum version) ---
+# Stage A: binned plain-LS grid -> rho estimate. Stage B: GLS grid on raw
+# points with three family tiers (main / log / accel) combined by a
+# penalized joint posterior mean. Polynomial/hinge families use O(1)
+# prefix-sum GLS fits; log/pow15 use direct transformed sums. Stage C:
+# local GLS refit. Segment shape correction (accel vertex / free-kink
+# two-seg) on top.
+
+_KAPPA = 3.0
+_TEMP_DIV = 1.5
+_PEN_LOG = 0.0
+_PEN_ACCEL = 6.0
+_USE_LOCAL = True
+_USE_VERTEX = True
+_VERTEX_MODE = "blend"
+_SEG_MARGIN = 2.0
+_SEG_TWO_BLEND = 0.5
+
+_MAIN_FAMS = ("lin", "two30", "two45", "two60")
+_LOG_FAMS = ("log5", "log12", "log30")
+_ACCEL_FAMS = ("quad", "sq", "pow15")
+_PREFIX_FAMS = ("lin", "quad", "sq", "two30", "two45", "two60")
+_DIRECT_FAMS = ("pow15", "log5", "log12", "log30")
+
+_BINOML = ((1,), (1, 1), (1, 2, 1), (1, 3, 3, 1), (1, 4, 6, 4, 1))
+
+
+def _solve_lin(G, g):
+    n = len(g)
+    if n == 2:
+        det = G[0][0] * G[1][1] - G[0][1] * G[1][0]
+        if abs(det) < 1e-12:
+            return None
+        return [(g[0] * G[1][1] - g[1] * G[0][1]) / det,
+                (G[0][0] * g[1] - G[1][0] * g[0]) / det]
+    if n == 3:
+        a, b, c = G[0]
+        d, e, f = G[1]
+        h, i, j = G[2]
+        A = e * j - f * i
+        B = c * i - b * j
+        C = b * f - c * e
+        det = a * A + d * B + h * C
+        if abs(det) < 1e-12:
+            return None
+        return [(g[0] * A + g[1] * B + g[2] * C) / det,
+                (g[0] * (f * h - d * j) + g[1] * (a * j - c * h) + g[2] * (c * d - a * f)) / det,
+                (g[0] * (d * i - e * h) + g[1] * (b * h - a * i) + g[2] * (a * e - b * d)) / det]
+    A = [list(G[i]) + [g[i]] for i in range(n)]
+    for c in range(n):
+        p = max(range(c, n), key=lambda r: abs(A[r][c]))
+        if abs(A[p][c]) < 1e-12:
+            return None
+        A[c], A[p] = A[p], A[c]
+        piv = A[c][c]
+        for r in range(n):
+            if r != c and A[r][c] != 0.0:
+                f = A[r][c] / piv
+                for k in range(c, n + 1):
+                    A[r][k] -= f * A[c][k]
+    return [A[i][n] / A[i][i] for i in range(n)]
+
+
+def _ps(P, a, b):
+    return P[b] - P[a]
+
+
+class _GLSPrep:
+    """Prefix sums for GLS fits with per-step AR(1) whitening.
+
+    Transformed rows: z_i = y_i - rho_i*y_{i-1}, phi~_i = phi_i - rho_i*phi_{i-1}
+    (rho_0 = 0, phi_{-1} = 0). For polynomial bases phi_d(t) = (t-tau)_+^d the
+    Gram entries expand into range sums of:
+      T[p]: sum t^p            C[p][q]: sum rho_i t_i^p t_{i-1}^q
+      D[p]: sum rho_i^2 t_{i-1}^p   Z[p]: sum z_i t_i^p
+      W[p]: sum rho_i z_i t_{i-1}^p  ZZ: sum z_i^2
+    Per-tau shared sums (mono/cross/rho2/gz) feed all family Grams.
+    """
+
+    def __init__(self, xs, ys, rho):
+        self.xs = xs
+        self.ys = ys
+        self.n = n = len(xs)
+        dts = [xs[i + 1] - xs[i] for i in range(n - 1)]
+        dtmed = median(dts) if dts else 1.0
+        if dtmed <= 0:
+            dtmed = 1.0
+        self.dtmed = dtmed
+        rho_i = [0.0] * n
+        z = [0.0] * n
+        for i in range(n):
+            if i == 0:
+                z[i] = ys[0]
+            else:
+                rho_i[i] = rho ** ((xs[i] - xs[i - 1]) / dtmed) if rho > 0 else 0.0
+                z[i] = ys[i] - rho_i[i] * ys[i - 1]
+        self.rho_i = rho_i
+        self.z = z
+        self.T = [[0.0] * (n + 1) for _ in range(5)]
+        self.C = [[[0.0] * (n + 1) for _ in range(3)] for _ in range(3)]
+        self.D = [[0.0] * (n + 1) for _ in range(5)]
+        self.Z = [[0.0] * (n + 1) for _ in range(3)]
+        self.W = [[0.0] * (n + 1) for _ in range(3)]
+        self.ZZ = [0.0] * (n + 1)
+        for i in range(n):
+            t = xs[i]
+            tp = [1.0, t, t * t, t ** 3, t ** 4]
+            for p in range(5):
+                self.T[p][i + 1] = self.T[p][i] + tp[p]
+            for p in range(3):
+                self.Z[p][i + 1] = self.Z[p][i] + z[i] * tp[p]
+            self.ZZ[i + 1] = self.ZZ[i] + z[i] * z[i]
+            if i >= 1:
+                tm = xs[i - 1]
+                tmp = [1.0, tm, tm * tm, tm ** 3, tm ** 4]
+                ri = rho_i[i]
+                for p in range(3):
+                    for q in range(3):
+                        self.C[p][q][i + 1] = self.C[p][q][i] + ri * tp[p] * tmp[q]
+                    self.W[p][i + 1] = self.W[p][i] + ri * z[i] * tmp[p]
+                for p in range(5):
+                    self.D[p][i + 1] = self.D[p][i] + ri * ri * tmp[p]
+            else:
+                for p in range(3):
+                    for q in range(3):
+                        self.C[p][q][i + 1] = self.C[p][q][i]
+                    self.W[p][i + 1] = self.W[p][i]
+                for p in range(5):
+                    self.D[p][i + 1] = self.D[p][i]
+        self.Szz = self.ZZ[n]
+        self._ts_cache = {}
+        self.G00 = n - 2 * self.C[0][0][n] + self.D[0][n]
+        self.g0 = self.Z[0][n] - self.W[0][n]
+
+    def tau_sums(self, tau):
+        """Shared per-tau sums: (k, mono[5], cross[3][3], rho2[5], gz[3])."""
+        cached = self._ts_cache.get(tau)
+        if cached is not None:
+            return cached
+        n = self.n
+        k = bisect.bisect_right(self.xs, tau)
+        nt = -tau
+        nt2 = nt * nt
+        ntp = (1.0, nt, nt2, nt2 * nt, nt2 * nt2)
+        T = self.T
+        C = self.C
+        D = self.D
+        Z = self.Z
+        W = self.W
+        k1 = k + 1
+        B = _BINOML
+        mono = []
+        for m in range(5):
+            s = 0.0
+            Bm = B[m]
+            for j in range(m + 1):
+                s += Bm[j] * ntp[m - j] * (T[j][n] - T[j][k])
+            mono.append(s)
+        cross = [[0.0] * 3 for _ in range(3)]
+        for a in range(3):
+            Ba = B[a]
+            for b in range(3):
+                Bb = B[b]
+                s = 0.0
+                for j in range(a + 1):
+                    ca = Ba[j] * ntp[a - j]
+                    Cj = C[j]
+                    for l in range(b + 1):
+                        s += ca * Bb[l] * ntp[b - l] * (Cj[l][n] - Cj[l][k1])
+                cross[a][b] = s
+        rho2 = []
+        for m in range(5):
+            s = 0.0
+            Bm = B[m]
+            for j in range(m + 1):
+                s += Bm[j] * ntp[m - j] * (D[j][n] - D[j][k1])
+            rho2.append(s)
+        gz = [self.g0]
+        for a in (1, 2):
+            Ba = B[a]
+            s = 0.0
+            for j in range(a + 1):
+                s += Ba[j] * ntp[a - j] * (
+                    (Z[j][n] - Z[j][k]) - (W[j][n] - W[j][k1]))
+            gz.append(s)
+        out = (k, mono, cross, rho2, gz)
+        self._ts_cache[tau] = out
+        return out
+
+    def gram_from(self, S, tau, degs):
+        k, mono, cross, rho2, gz = S
+        nb = len(degs)
+        G = [[0.0] * nb for _ in range(nb)]
+        dk = self.xs[k] - tau if k < self.n else 0.0
+        rk = self.rho_i[k] if k < self.n else 0.0
+        for ai in range(nb):
+            for bi in range(ai, nb):
+                a, b = degs[ai], degs[bi]
+                if a == 0 and b == 0:
+                    v = self.G00
+                elif a == 0:
+                    v = mono[b] - cross[0][b] - cross[b][0] + rho2[b] - rk * dk ** b
+                else:
+                    v = mono[a + b] - cross[a][b] - cross[b][a] + rho2[a + b]
+                G[ai][bi] = v
+                G[bi][ai] = v
+        return G
+
+    def hinge_gram(self, S, tau, tk):
+        """Gram/g for basis (1, min(x,tk), (x-tk)+), x=(t-tau)+."""
+        S2 = self.tau_sums(tau + tk)
+        k2, mono2, cross2, rho22, gz2 = S2
+        Gx = self.gram_from(S, tau, [0, 1])
+        G2 = self.gram_from(S2, tau + tk, [0, 1])
+        Gx2 = ((mono2[2] + tk * mono2[1])
+               - (cross2[1][1] + tk * cross2[0][1])
+               - (cross2[1][1] + tk * cross2[1][0])
+               + (rho22[2] + tk * rho22[1]))
+        if k2 < self.n:
+            Gx2 -= self.rho_i[k2] * (self.xs[k2 - 1] - tau) * (self.xs[k2] - tau - tk)
+        G = [[Gx[0][0], Gx[0][1] - G2[0][1], G2[0][1]],
+             [Gx[0][1] - G2[0][1], Gx[1][1] - 2 * Gx2 + G2[1][1], Gx2 - G2[1][1]],
+             [G2[0][1], Gx2 - G2[1][1], G2[1][1]]]
+        g = [self.g0, S[4][1] - gz2[1], gz2[1]]
+        return G, g, k2
+
+
+def _poly_fit(prep, tau, fam, S=None):
+    xs = prep.xs
+    n = prep.n
+    T = xs[-1] - tau
+    if T < 10:
+        return None
+    if S is None:
+        S = prep.tau_sums(tau)
+    k = S[0]
+    if k < 3 or n - k < 5:
+        return None
+    if fam.startswith("two"):
+        tk = float(fam[3:])
+        if T <= tk + 5:
+            return None
+        G, g, k2 = prep.hinge_gram(S, tau, tk)
+        if n - k2 < 3:
+            return None
+        beta = _solve_lin(G, g)
+        if beta is None or beta[1] <= 0 or beta[2] <= 0:
+            return None
+        R = beta[1] * tk + beta[2] * (T - tk)
+        if R <= 0.02 or beta[1] * tk < 0.10 * R:
+            return None
+    else:
+        degs = [0, 1] if fam == "lin" else [0, 1, 2] if fam == "quad" else [0, 2]
+        G = prep.gram_from(S, tau, degs)
+        g = [S[4][d] for d in degs]
+        beta = _solve_lin(G, g)
+        if beta is None:
+            return None
+        if fam == "lin":
+            if beta[1] <= 0:
+                return None
+            R = beta[1] * T
+        elif fam == "sq":
+            if beta[1] <= 0:
+                return None
+            R = beta[1] * T * T
+        else:
+            R = beta[1] * T + beta[2] * T * T
+            if R <= 0.02 or beta[1] < -0.05 * R / T or beta[1] + 2 * beta[2] * T <= 0:
+                return None
+        if R <= 0.02:
+            return None
+    nb = len(beta)
+    sse = prep.Szz - sum(beta[a] * g[a] for a in range(nb))
+    return max(sse, 0.0), beta, R
+
+
+def _hinge_sse(prep, tau, tk, S=None):
+    """Free-kink two-seg GLS fit (beta>0 only). Returns (sse, beta) or None."""
+    if tau + tk >= prep.xs[-1] - 3:
+        return None
+    if S is None:
+        S = prep.tau_sums(tau)
+    if S[0] < 3 or prep.n - S[0] < 5:
+        return None
+    G, g, k2 = prep.hinge_gram(S, tau, tk)
+    if prep.n - k2 < 3:
+        return None
+    beta = _solve_lin(G, g)
+    if beta is None or beta[1] <= 0 or beta[2] <= 0:
+        return None
+    sse = prep.Szz - sum(beta[a] * g[a] for a in range(3))
+    return max(sse, 0.0), beta
+
+
+def _direct_fit(prep, tau, fam):
+    """GLS single-basis fit (pow15 / log lags) by direct transformed sums."""
+    xs = prep.xs
+    n = prep.n
+    T = xs[-1] - tau
+    if T < 10:
+        return None
+    k = bisect.bisect_right(xs, tau)
+    if k < 3 or n - k < 5:
+        return None
+    z = prep.z
+    rho_i = prep.rho_i
+    G01 = 0.0
+    G11 = 0.0
+    g1 = 0.0
+    prev_phi = 0.0
+    if fam == "pow15":
+        fT = T ** 1.5
+        for i in range(n):
+            x = xs[i] - tau
+            ph = x ** 1.5 if x > 0 else 0.0
+            if i == 0:
+                phit = ph
+                phit0 = 1.0
+            else:
+                ri = rho_i[i]
+                phit = ph - ri * prev_phi
+                phit0 = 1.0 - ri
+            G01 += phit0 * phit
+            G11 += phit * phit
+            g1 += phit * z[i]
+            prev_phi = ph
+    else:
+        lag = float(fam[3:])
+        fT = math.log1p(T / lag)
+        log1p = math.log1p
+        for i in range(n):
+            x = xs[i] - tau
+            ph = log1p(x / lag) if x > 0 else 0.0
+            if i == 0:
+                phit = ph
+                phit0 = 1.0
+            else:
+                ri = rho_i[i]
+                phit = ph - ri * prev_phi
+                phit0 = 1.0 - ri
+            G01 += phit0 * phit
+            G11 += phit * phit
+            g1 += phit * z[i]
+            prev_phi = ph
+    beta = _solve_lin([[prep.G00, G01], [G01, G11]], [prep.g0, g1])
+    if beta is None or beta[1] <= 0:
+        return None
+    R = beta[1] * fT
+    if R <= 0.02:
+        return None
+    if fam.startswith("log"):
+        lag = float(fam[3:])
+        if beta[1] * math.log1p(min(20.0, 0.3 * T) / lag) < 0.15 * R:
+            return None
+    sse = prep.Szz - (beta[0] * prep.g0 + beta[1] * g1)
+    return max(sse, 0.0), beta, R
+
+
+def _rise_grid(xs, ys, prep, taus, kappa, with_direct, direct_stride=1):
+    n = len(xs)
+    scored_main = []
+    scored_log = []
+    scored_acc = []
+    accel_best = None
+    logn = math.log(max(n, 3))
+    for ti, tau in enumerate(taus):
+        best = None
+        bestl = None
+        besta = None
+        S = prep.tau_sums(tau)
+        for fam in _PREFIX_FAMS:
+            fit = _poly_fit(prep, tau, fam, S)
+            if fit is None:
+                continue
+            sc = n * math.log(max(fit[0], 1e-12) / n) + kappa * len(fit[1]) * logn
+            if fam in _ACCEL_FAMS:
+                if besta is None or sc < besta[0]:
+                    besta = (sc, fam, fit[1], fit[2])
+            elif best is None or sc < best[0]:
+                best = (sc, fam, fit[1], fit[2])
+        if with_direct and ti % direct_stride == 0:
+            for fam in _DIRECT_FAMS:
+                fit = _direct_fit(prep, tau, fam)
+                if fit is None:
+                    continue
+                sc = n * math.log(max(fit[0], 1e-12) / n) + kappa * 2 * logn
+                if fam in _ACCEL_FAMS:
+                    if besta is None or sc < besta[0]:
+                        besta = (sc, fam, fit[1], fit[2])
+                elif bestl is None or sc < bestl[0]:
+                    bestl = (sc, fam, fit[1], fit[2])
+        if best is not None:
+            scored_main.append((tau, best[0], best[1], best[2], best[3]))
+        if bestl is not None:
+            scored_log.append((tau, bestl[0], bestl[1], bestl[2], bestl[3]))
+        if besta is not None:
+            scored_acc.append((tau, besta[0], besta[1], besta[2], besta[3]))
+            if accel_best is None or besta[0] < accel_best[1]:
+                accel_best = (tau, besta[0], besta[1], besta[2], besta[3])
+    return scored_main, scored_log, scored_acc, accel_best
+
+
+def _joint_mean(scored_main, scored_log, scored_acc, temp_div):
+    """Posterior mean over (tau, tier) with per-tier prior penalties.
+    Returns (onset, arg_entry, accel_competitive)."""
+    tiers = ((scored_main, 0.0), (scored_log, _PEN_LOG), (scored_acc, _PEN_ACCEL))
+    smin = None
+    arg = None
+    acc_best_pen = None
+    for scored, pen in tiers:
+        for e in scored:
+            sp = e[1] + pen
+            if smin is None or sp < smin:
+                smin = sp
+                arg = e
+    if smin is None:
+        return None, None, False
+    for e in scored_acc:
+        sp = e[1] + _PEN_ACCEL
+        if acc_best_pen is None or sp < acc_best_pen:
+            acc_best_pen = sp
+    num = 0.0
+    den = 0.0
+    for scored, pen in tiers:
+        for e in scored:
+            w = math.exp(-(e[1] + pen - smin) / temp_div)
+            if w < 1e-4:
+                continue
+            num += w * e[0]
+            den += w
+    if den <= 0:
+        return None, None, False
+    acc_comp = acc_best_pen is not None and acc_best_pen <= smin + 4.0
+    return num / den, arg, acc_comp
+
+
+def _rise_pred(x, tau, fam, beta):
+    xx = max(x - tau, 0.0)
+    if fam == "lin":
+        return beta[0] + beta[1] * xx
+    if fam == "quad":
+        return beta[0] + beta[1] * xx + beta[2] * xx * xx
+    if fam == "sq":
+        return beta[0] + beta[1] * xx * xx
+    if fam == "pow15":
+        return beta[0] + beta[1] * xx ** 1.5
+    if fam.startswith("two"):
+        tk = float(fam[3:])
+        return beta[0] + beta[1] * min(xx, tk) + beta[2] * max(xx - tk, 0.0)
+    lag = float(fam[3:])
+    return beta[0] + beta[1] * math.log1p(xx / lag)
+
+
+def _est_rho(xs, ys, arg):
+    if arg is None:
+        return 0.0
+    tau, _, fam, beta, _ = arg
+    res = [ys[i] - _rise_pred(xs[i], tau, fam, beta) for i in range(len(xs))]
+    dts = [xs[i + 1] - xs[i] for i in range(len(xs) - 1)]
+    dtmed = median(dts) if dts else 1.0
+    if dtmed <= 0:
+        dtmed = 1.0
+    num = 0.0
+    den = 0.0
+    for i in range(1, len(xs)):
+        if xs[i] - xs[i - 1] <= 3 * dtmed:
+            num += res[i] * res[i - 1]
+            den += res[i - 1] * res[i - 1]
+    if den <= 0:
+        return 0.0
+    rho = num / den
+    return min(max(rho, 0.0), 0.85)
+
+
+def _gls_basis_fit(xs, ys, rho, cols):
+    """GLS fit y ~ sum_j beta_j * cols[j](x) (cols[0] should be intercept).
+    Direct transformed sums. Returns (sse, beta) or None."""
+    n = len(xs)
+    nb = len(cols)
+    dts = [xs[i + 1] - xs[i] for i in range(n - 1)]
+    dtmed = median(dts) if dts else 1.0
+    if dtmed <= 0:
+        dtmed = 1.0
+    G = [[0.0] * nb for _ in range(nb)]
+    g = [0.0] * nb
+    Szz = 0.0
+    prev = None
+    prev_y = 0.0
+    for i in range(n):
+        t = xs[i]
+        raw = [c(t) for c in cols]
+        if i == 0:
+            row = raw
+            z = ys[0]
+        else:
+            ri = rho ** ((t - xs[i - 1]) / dtmed) if rho > 0 else 0.0
+            row = [raw[j] - ri * prev[j] for j in range(nb)]
+            z = ys[i] - ri * prev_y
+        prev = raw
+        prev_y = ys[i]
+        Szz += z * z
+        for a in range(nb):
+            g[a] += row[a] * z
+            for b in range(nb):
+                G[a][b] += row[a] * row[b]
+    beta = _solve_lin(G, g)
+    if beta is None:
+        return None
+    sse = Szz - sum(beta[a] * g[a] for a in range(nb))
+    return max(sse, 0.0), beta
+
+
+def _gls_free(xs, ys, rho, degs):
+    """Free GLS polynomial fit (basis t^degs). Returns (sse, beta) or None."""
+    return _gls_basis_fit(xs, ys, rho, [lambda t, d=d: t ** d for d in degs])
+
+
+def _vertex_from(xs, ys, tau0, m, R, rho):
+    """Free-quadratic vertex onset from points at/after tau0-5 (GLS)."""
+    sel = [i for i in range(len(xs)) if xs[i] >= tau0 - 5]
+    if len(sel) < 10:
+        return None
+    sx = [xs[i] for i in sel]
+    sy = [ys[i] for i in sel]
+    if len(sx) > 400:
+        st = (len(sx) + 399) // 400
+        sx = sx[::st]
+        sy = sy[::st]
+    fq = _gls_free(sx, sy, rho, (0, 1, 2))
+    if fq is None:
+        return None
+    _, bq = fq
+    a0, b0, c0 = bq
+    if c0 <= 1e-9:
+        return None
+    xv = -b0 / (2 * c0)
+    yv = a0 - b0 * b0 / (4 * c0)
+    if yv > m + max(0.08, 0.15 * R):
+        return None
+    if not (xs[0] <= xv <= xs[-1]):
+        return None
+    if b0 + 2 * c0 * xs[-1] <= 0:
+        return None
+    return xv
+
+
+def _seg_classify(xs, ys, on_m, rho):
+    """Classify rise shape on segment [on_m-25, end]: accel sq vs free-kink
+    two-seg vs lin. Returns (kind, onset); onset = posterior mean over tau
+    within the winning model (temp 1.5)."""
+    sel = [i for i in range(len(xs)) if xs[i] >= on_m - 25]
+    if len(sel) < 15:
+        return None, None
+    sx = [xs[i] for i in sel]
+    sy = [ys[i] for i in sel]
+    if len(sx) > 300:
+        st = (len(sx) + 299) // 300
+        sx = sx[::st]
+        sy = sy[::st]
+    n = len(sx)
+    logn = math.log(max(n, 3))
+    prep = _GLSPrep(sx, sy, rho)
+
+    def score(sse, p):
+        return n * math.log(max(sse, 1e-12) / n) + p * logn
+
+    taus = []
+    t = max(sx[0] + 3, on_m - 32)
+    while t <= on_m + 12:
+        taus.append(t)
+        t += 1.0
+    if not taus:
+        return None, None
+    res = {"accel": [], "two": [], "lin": []}
+    for tau in taus:
+        S = prep.tau_sums(tau)
+        f = _poly_fit(prep, tau, "lin", S)
+        if f is not None:
+            res["lin"].append((tau, score(f[0], 3)))
+        f = _poly_fit(prep, tau, "sq", S)
+        if f is not None:
+            res["accel"].append((tau, score(f[0], 3)))
+        best_t = None
+        tk = 8.0
+        while tk <= 64.0:
+            f = _hinge_sse(prep, tau, tk, S)
+            if f is not None:
+                sc = score(f[0], 5)
+                if best_t is None or sc < best_t:
+                    best_t = sc
+            tk += 7.0
+        if best_t is not None:
+            res["two"].append((tau, best_t))
+    best = {}
+    onset = {}
+    for kind, lst in res.items():
+        if not lst:
             continue
-        b_r = median(pre_r)
-        for t2 in xs:
-            if t2 <= t1 or t2 - t1 > 60 or t2 > ons0 + 45:
+        smin = min(s for _, s in lst)
+        num = 0.0
+        den = 0.0
+        for tau, s in lst:
+            w = math.exp(-(s - smin) / 1.5)
+            if w < 1e-4:
                 continue
-            post_r = [y for x, y in zip(xs, ys) if x >= t2]
-            if len(post_r) < 3:
-                continue
-            p_r = median(post_r)
-            if p_r <= b_r + 0.05:
-                continue
-            pred = [b_r if x <= t1 else p_r if x >= t2
-                    else b_r + (p_r - b_r) * (x - t1) / (t2 - t1) for x in xs]
-            sse = _trimmed_sse(xs, ys, pred)
-            if best_r is None or sse < best_r[0]:
-                best_r = (sse, t1, t2)
-    if best_r and best_r[0] < 0.88 * step_sse and best_r[2] - best_r[1] >= 12 and best_r[1] >= ons0 - 12:
-        return best_r[1]
-    cross = _crossing_onset(ct, lv, base, shift, ons0 - 25, ons0 + 12, frac=0.42)
-    if cross is not None and 0 <= cross - step_on <= 12:
-        return cross
-    if best_r and best_r[0] < 0.95 * step_sse and best_r[1] >= ons0 - 25 and cross is None:
-        return best_r[1]
-    return step_on
+            num += w * tau
+            den += w
+        best[kind] = smin
+        onset[kind] = num / den if den > 0 else None
+    if not best:
+        return None, None
+    order = sorted(best.items(), key=lambda kv: kv[1])
+    kind, sc = order[0]
+    if len(order) > 1 and order[1][1] - sc < _SEG_MARGIN:
+        return "lin", onset.get("lin")
+    return kind, onset.get(kind)
 
 
 def refine_rise(ct, lv, ons0, info=None):
-    W = max(75.0, 0.3 * (ct[-1] - ct[0])) if len(ct) > 1 else 75.0
-    lo = bisect.bisect_left(ct, ons0 - W)
-    hi = bisect.bisect_right(ct, ons0 + W)
+    n = len(ct)
+    if n < 20:
+        return ons0
+    sm = [median(lv[max(0, i - 1):i + 2]) for i in range(n)]
+    span = ct[-1] - ct[0]
+    # ---- stage A: binned plain-LS grid ----
+    bw = max(0.6, span / 190.0)
+    bt = []
+    bl = []
+    i = 0
+    while i < n:
+        j = i
+        acc = []
+        while j < n and ct[j] - ct[i] < bw:
+            acc.append(sm[j])
+            j += 1
+        bt.append(0.5 * (ct[i] + ct[j - 1]))
+        bl.append(median(acc))
+        i = j
+    if len(bt) < 15:
+        return ons0
+    prep_a = _GLSPrep(bt, bl, 0.0)
+    taus = []
+    t = bt[0] + 8
+    step_a = max(bw * 0.5, span / 300.0)
+    while t <= bt[-1] - 14:
+        taus.append(t)
+        t += step_a
+    sm_, sl_, sa_, _ = _rise_grid(bt, bl, prep_a, taus, _KAPPA, True)
+    on_a, arg_a, _ = _joint_mean(sm_, sl_, sa_, _TEMP_DIV)
+    if on_a is None or arg_a[4] < 0.10:
+        return ons0
+    # ---- stage B: GLS grid on raw points (strided to <=500) ----
+    rho = _est_rho(ct, sm, arg_a)
+    if n > 500:
+        st = (n + 499) // 500
+        bx = ct[::st]
+        by = sm[::st]
+    else:
+        bx, by = ct, sm
+    prep_b = _GLSPrep(bx, by, rho)
+    taus_b = []
+    t = bx[0] + 8
+    while t <= bx[-1] - 14:
+        taus_b.append(t)
+        t += 0.5
+    sm_b, sl_b, sa_b, accel_b = _rise_grid(bx, by, prep_b, taus_b, _KAPPA, True,
+                                           direct_stride=2 if len(bx) <= 300 else 3)
+    on_b, arg_b, _ = _joint_mean(sm_b, sl_b, sa_b, _TEMP_DIV)
+    if on_b is None:
+        return on_a
+    on = on_b
+    # ---- stage C: local GLS refit ----
+    if _USE_LOCAL:
+        si = bisect.bisect_left(ct, on - 40)
+        xs2 = ct[si:]
+        ys2 = sm[si:]
+        if len(xs2) > 600:
+            st = (len(xs2) + 599) // 600
+            xs2 = xs2[::st]
+            ys2 = ys2[::st]
+        if len(xs2) >= 20:
+            prep_c = _GLSPrep(xs2, ys2, rho)
+            lo_c = max(xs2[0] + 6, on - 14)
+            hi_c = min(xs2[-1] - 12, on + 14)
+            if hi_c > lo_c:
+                taus_c = []
+                t = lo_c
+                while t <= hi_c:
+                    taus_c.append(t)
+                    t += 0.5
+                sm_c, sl_c, sa_c, _ = _rise_grid(xs2, ys2, prep_c, taus_c, _KAPPA, True)
+                on_c, _, _ = _joint_mean(sm_c, sl_c, sa_c, _TEMP_DIV)
+                if on_c is not None:
+                    on = on_c
+    # ---- segment shape correction: accel vertex / two-seg onset ----
+    if _USE_VERTEX and _VERTEX_MODE != "off":
+        kind, on_seg = _seg_classify(ct, sm, on, rho)
+        if kind == "accel" and on_seg is not None:
+            xv = _vertex_from(ct, sm, on_seg, arg_b[3][0], arg_b[4], rho)
+            cand = on_seg
+            if xv is not None and abs(xv - on_seg) <= 25:
+                cand = xv if _VERTEX_MODE == "full" else 0.5 * (on_seg + xv)
+            if abs(cand - on) <= 40:
+                on = cand
+        elif kind == "two" and on_seg is not None and abs(on_seg - on) <= 25:
+            on = (1.0 - _SEG_TWO_BLEND) * on + _SEG_TWO_BLEND * on_seg
+    return min(max(on, ct[0]), ct[-1])
+
+def refine_spike(ct, lv, ons0, m1, m2, dur=10.0):
+    lo = bisect.bisect_left(ct, ons0 - 35)
+    hi = bisect.bisect_right(ct, ons0 + dur + 30)
     xs, ys = ct[lo:hi], lv[lo:hi]
     if len(xs) < 10:
         return ons0
+    sm = [median(ys[max(0, i - 1):i + 2]) for i in range(len(ys))]
+    n = len(xs)
+    # prefix sums for 3-mean split (fall-side anchor + fallback onset)
+    Py = [0.0] * (n + 1)
+    Pyy = [0.0] * (n + 1)
+    for i in range(n):
+        Py[i + 1] = Py[i] + sm[i]
+        Pyy[i + 1] = Pyy[i] + sm[i] * sm[i]
+
+    def seg_sse(a, b):
+        c = b - a
+        s = Py[b] - Py[a]
+        return (Pyy[b] - Pyy[a]) - s * s / c
+
     best = None
-    best_quad = None
-    best_lin_plain = None
-    best_lin_t0 = None
-    t0 = max(xs[0] + 3, ons0 - 35)
-    t0_end = ons0 + 30
-    while t0 <= t0_end:
-        i0 = bisect.bisect_left(xs, t0 - 45)
-        seg_x, seg_y = xs[i0:], ys[i0:]
-        if len(seg_x) > 350:
-            st = (len(seg_x) + 349) // 350
-            seg_x, seg_y = seg_x[::st], seg_y[::st]
-        k = bisect.bisect_right(seg_x, t0)
-        pre = seg_y[:k]
-        post_x = [x - t0 for x in seg_x[k:]]
-        post_y = seg_y[k:]
-        if len(pre) >= 3 and len(post_x) >= 5:
-            m1 = median(pre)
-            yy = [y - m1 for y in post_y]
-            models = []
-            sxx = sum(x * x for x in post_x)
-            if sxx > 0:
-                sl = sum(x * y for x, y in zip(post_x, yy)) / sxx
-                if sl > 0:
-                    models.append((("lin", sl), [m1] * k + [m1 + sl * x for x in post_x], 1.0))
-            sx2 = sum(x ** 3 for x in post_x)
-            sx3 = sum(x ** 4 for x in post_x)
-            t1 = sum(x * y for x, y in zip(post_x, yy))
-            t2 = sum(x * x * y for x, y in zip(post_x, yy))
-            det = sxx * sx3 - sx2 * sx2
-            if abs(det) > 1e-12:
-                b = (t1 * sx3 - t2 * sx2) / det
-                c = (sxx * t2 - sx2 * t1) / det
-                if b + 2 * c * post_x[-1] > 0:
-                    models.append((("quad", b, c),
-                                   [m1] * k + [m1 + b * x + c * x * x for x in post_x], 1.02))
-            for tau in (4.0, 10.0, 25.0):
-                phi = [math.log1p(x / tau) for x in post_x]
-                spp = sum(p * p for p in phi)
-                if spp > 0:
-                    A = sum(p * y for p, y in zip(phi, yy)) / spp
-                    if A > 0:
-                        models.append((("log", A, tau),
-                                       [m1] * k + [m1 + A * p for p in phi], 1.02))
-            T = post_x[-1]
-            if T > 20:
-                tk = 0.4 * T
-                b1 = [min(x, tk) for x in post_x]
-                b2 = [max(0.0, x - tk) for x in post_x]
-                s11 = sum(x * x for x in b1)
-                s12 = sum(x * y for x, y in zip(b1, b2))
-                s22 = sum(x * x for x in b2)
-                u1 = sum(x * y for x, y in zip(b1, yy))
-                u2 = sum(x * y for x, y in zip(b2, yy))
-                det2 = s11 * s22 - s12 * s12
-                if abs(det2) > 1e-12:
-                    s1 = (u1 * s22 - u2 * s12) / det2
-                    s2 = (s11 * u2 - s12 * u1) / det2
-                    if s1 > 0 and s2 > 0:
-                        models.append((("two", s1, s2, tk),
-                                       [m1] * k +
-                                       [m1 + s1 * a + s2 * b for a, b in zip(b1, b2)], 1.03))
-            for curve, pred, pen in models:
-                sse = _trimmed_sse(seg_x, seg_y, pred) * pen / len(seg_y)
-                if best is None or sse < best[0]:
-                    best = (sse, t0, m1, curve)
-                plain = sum((y - p) ** 2 for y, p in zip(seg_y, pred)) / len(seg_y)
-                if curve[0] == "quad" and curve[2] > 0 and (best_quad is None or plain < best_quad[0]):
-                    best_quad = (plain, t0, curve[1], curve[2])
-                elif curve[0] == "lin" and (best_lin_plain is None or plain < best_lin_plain):
-                    best_lin_plain = plain
-                    best_lin_t0 = t0
-        t0 += 0.25
+    for s in range(2, n - 4):
+        sa = seg_sse(0, s)
+        for e in range(s + 2, n - 1):
+            tot = sa + seg_sse(s, e) + seg_sse(e, n)
+            if best is None or tot < best[0]:
+                best = (tot, s, e)
     if best is None:
         return ons0
-    _, t0g, m1, curve = best
-    ests = []
-    vertex_cands = []
-    if info and info.get("vertex") is not None and ons0 - 35 <= info["vertex"] <= ons0 + 15:
-        vertex_cands.append(info["vertex"])
-    grid_curv = False
-    if best_quad is not None and best_quad[3] > 0:
-        av2 = best_quad[1] - best_quad[2] / (2 * best_quad[3])
-        if ons0 - 35 <= av2 <= ons0 + 15:
-            vertex_cands.append(av2)
-        if best_lin_plain is not None and best_quad[0] < 0.88 * best_lin_plain:
-            grid_curv = True
-    ests.extend(vertex_cands)
-    ests.append(ons0)
-    if best_lin_t0 is not None and abs(best_lin_t0 - ons0) <= 25:
-        ests.append(best_lin_t0)
-    if curve[0] in ("lin", "log", "two") and not grid_curv and abs(t0g - ons0) <= 20:
-        ests.append(t0g)
+    _, s, e = best
+    split_on = 0.5 * (xs[s - 1] + xs[s])
+    t2_0 = xs[e]
+    Syy = Pyy[n]
 
-    def curve_end(x):
-        if curve[0] == "lin":
-            return curve[1] * x
-        if curve[0] == "quad":
-            return curve[1] * x + curve[2] * x * x
-        if curve[0] == "log":
-            return curve[1] * math.log1p(x / curve[2])
-        return curve[1] * min(x, curve[3]) + curve[2] * max(0.0, x - curve[3])
+    Pt = [0.0] * (n + 1)
+    Pt2 = [0.0] * (n + 1)
+    Pty = [0.0] * (n + 1)
+    for i in range(n):
+        Pt[i + 1] = Pt[i] + xs[i]
+        Pt2[i + 1] = Pt2[i] + xs[i] * xs[i]
+        Pty[i + 1] = Pty[i] + xs[i] * sm[i]
 
-    R_hat = max(curve_end(xs[-1] - t0g), median(ys[-5:]) - m1, 0.1)
-    wx = [x - t0g for x in xs if x >= t0g - 30]
-    wy = [y for x, y in zip(xs, ys) if x >= t0g - 30]
-    xr_w = None
-    if len(wx) >= 10 and wx[-1] - wx[0] >= 20:
-        qw = qfit(wx, wy)
-        if qw is not None:
-            a0w, b0w, c0w, sse_qw = qw
-            _, _, sse_lw = linfit(wx, wy)
-            if c0w > 1e-9 and sse_qw < 0.9 * sse_lw:
-                xv = -b0w / (2 * c0w)
-                yv = a0w - b0w * b0w / (4 * c0w)
-                if -45 <= xv <= 30 and yv <= m1 + max(0.10, 0.2 * R_hat):
-                    xr_w = xv + math.sqrt(max(m1 - yv, 0.0) / c0w)
-    risen = [(x - t0g, y) for x, y in zip(xs, ys) if x >= t0g - 2 and y > m1 + 0.18 * R_hat]
-    px = [p[0] for p in risen]
-    py = [p[1] for p in risen]
-    if len(px) >= 6 and px[-1] - px[0] >= 12:
-        qr = qfit(px, py)
-        if qr is not None:
-            a0, b0, c0, sse_q = qr
-            sl_l, ic_l, sse_l = linfit(px, py)
-            est_free = None
-            vertex = None
-            if sse_q < 0.95 * sse_l:
-                if c0 > 1e-9:
-                    xv = -b0 / (2 * c0)
-                    yv = a0 - b0 * b0 / (4 * c0)
-                    if -20 <= xv <= 15 and yv <= m1 + max(0.10, 0.2 * R_hat):
-                        vertex = t0g + xv
-                        est_free = vertex
-                if est_free is None:
-                    roots = []
-                    if abs(c0) > 1e-9:
-                        disc = b0 * b0 - 4 * c0 * (a0 - m1)
-                        if disc >= 0:
-                            sq = math.sqrt(disc)
-                            roots = [(-b0 - sq) / (2 * c0), (-b0 + sq) / (2 * c0)]
-                    elif abs(b0) > 1e-9:
-                        roots = [(m1 - a0) / b0]
-                    roots = [r for r in roots if -45 <= r <= 30 and b0 + 2 * c0 * r > -0.01]
-                    if roots:
-                        est_free = t0g + max(roots)
-            elif sl_l > 1e-9:
-                r = (m1 - ic_l) / sl_l
-                if -45 <= r <= 30:
-                    est_free = t0g + r
-            if est_free is not None:
-                ests.append(est_free)
-            if (vertex_cands or vertex is not None) and ((c0 > 1e-9 and sse_q < 0.85 * sse_l) or grid_curv):
-                pool = list(vertex_cands)
-                if vertex is not None and not vertex_cands:
-                    pool.append(vertex)
-                if xr_w is not None and t0g - 22 <= t0g + xr_w <= ons0 + 15:
-                    pool.append(t0g + xr_w)
-                return median(pool)
-            if xr_w is not None and sse_q < 0.9 * sse_l and ons0 - 25 <= t0g + xr_w <= ons0 + 15:
-                ests.append(t0g + xr_w)
-    pre_all = [y for x, y in zip(ct, lv) if x < t0g]
-    sd = 1.4826 * (mad(pre_all) or 0.04) if len(pre_all) >= 5 else 0.05
+    def clip_sums(a, r):
+        ia = bisect.bisect_right(xs, a)
+        ib = bisect.bisect_left(xs, a + r)
+        cnt_m = ib - ia
+        st = Pt[ib] - Pt[ia]
+        st2 = Pt2[ib] - Pt2[ia]
+        sy = Py[ib] - Py[ia]
+        sty = Pty[ib] - Pty[ia]
+        cnt_f = n - ib
+        sc = (st - cnt_m * a) / r + cnt_f
+        scc = (st2 - 2 * a * st + cnt_m * a * a) / (r * r) + cnt_f
+        scy = (sty - a * sy) / r + (Py[n] - Py[ib])
+        return sc, scc, scy, ia, ib
 
-    def curve_slope(x):
-        if curve[0] == "lin":
-            return curve[1]
-        if curve[0] == "quad":
-            return curve[1] + 2 * curve[2] * x
-        if curve[0] == "log":
-            return curve[1] / (curve[2] + x)
-        return curve[1] if x < curve[3] else curve[2]
+    def clip_form(a, r, t):
+        if t <= a:
+            return 0.0, 0.0
+        if t < a + r:
+            return 1.0 / r, -a / r
+        return 0.0, 1.0
 
-    thr = m1 + max(0.10, 2.0 * sd)
-    dep_est = None
-    rm = [median(lv[max(0, i - 2):i + 3]) for i in range(len(lv))]
-    i0 = bisect.bisect_left(ct, ons0 - 25)
-    for i in range(i0, len(ct)):
-        if rm[i] <= thr:
-            continue
-        j15 = bisect.bisect_right(ct, ct[i] + 15, i)
-        j35 = bisect.bisect_right(ct, ct[i] + 35, i)
-        w1 = rm[i:j15]
-        w2 = rm[j15:j35]
-        if not w1 or sum(1 for z in w1 if z > m1 + 0.10) < 0.7 * len(w1):
-            continue
-        if w2 and (sum(1 for z in w2 if z > m1 + 0.10) < 0.7 * len(w2)
-                   or median(w2) < median(w1) - 0.05):
-            continue
-        sl = max(curve_slope(max(ct[i] - t0g, 0.0)), 0.002)
-        lag = min((thr - m1) / sl, 12.0)
-        dep_est = ct[i] - lag
-        ests.append(dep_est)
-        break
-    last_base = None
-    i0 = bisect.bisect_left(ct, ons0 - 40)
-    i1 = bisect.bisect_right(ct, ons0 + 20)
-    for i in range(i0, i1):
-        a = bisect.bisect_left(ct, ct[i] - 12, 0, i)
-        b = bisect.bisect_right(ct, ct[i] + 17, i)
-        c = bisect.bisect_right(ct, ct[i] + 2, i)
-        pre_w = rm[a:i]
-        post_w = rm[c:b]
-        if len(pre_w) < 3 or len(post_w) < 3:
-            continue
-        pm, qm = median(pre_w), median(post_w)
-        if pm <= m1 + max(0.08, 1.5 * sd) and qm >= m1 + max(0.15, 0.25 * R_hat) and qm > pm + max(0.10, 0.12 * R_hat):
-            last_base = ct[i]
-    if last_base is not None:
-        ests.append(last_base)
-    if R_hat < 3.5 * sd and (dep_est is not None or last_base is not None):
-        pool = [e for e in (dep_est, last_base) if e is not None] + [ons0]
-        return median(pool)
-    if not ests:
-        return t0g
-    return median(ests)
-
-
-def refine_spike(ct, lv, ons0, m1, m2, dur=10.0):
-    lo = bisect.bisect_left(ct, ons0 - 20)
-    hi = bisect.bisect_right(ct, ons0 + dur + 18)
-    xs, ys = ct[lo:hi], lv[lo:hi]
-    if len(xs) < 8:
-        return ons0
-    best = None
-    s_lo = bisect.bisect_left(xs, ons0 - 12)
-    s_hi = bisect.bisect_right(xs, ons0 + 10)
-    for s in range(max(3, s_lo), min(len(xs) - 3, s_hi)):
-        e = bisect.bisect_right(xs, xs[s] + dur, s)
-        if e - s < 1 or len(xs) - e < 2:
-            continue
-        a, b, c = ys[:s], ys[s:e], ys[e:]
-        ma, mb, mc = sum(a) / len(a), sum(b) / len(b), sum(c) / len(c)
-        if mb <= ma or mb <= mc:
-            continue
-        pred = [ma] * s + [mb] * (e - s) + [mc] * (len(ys) - e)
-        sse = _trimmed_sse(xs, ys, pred)
-        if best is None or sse < best[0]:
-            best = (sse, 0.5 * (xs[s - 1] + xs[s]))
-    split_on = best[1] if best else ons0
-    elev = m2 - m1
-    if elev > 0.05:
-        rm = [median(lv[max(0, i - 1):i + 2]) for i in range(len(lv))]
-        thr = m1 + 0.30 * elev
-        persist = m1 + 0.45 * elev
-        i0 = bisect.bisect_left(ct, ons0 - 14)
-        i1 = bisect.bisect_right(ct, ons0 + 8)
-        for i in range(i0, i1):
-            if rm[i] <= thr:
+    def fit_trap(t1, r1, t2, r2):
+        # y = a + b*(clip1-clip2) + c*1{t>=t2+r2}; prefix-sum LS
+        sc1, scc1, scy1, ia1, ib1 = clip_sums(t1, r1)
+        sc2, scc2, scy2, ia2, ib2 = clip_sums(t2, r2)
+        bounds = sorted(set([0, ia1, ib1, ia2, ib2, n]))
+        s12 = 0.0
+        for s_i in range(len(bounds) - 1):
+            s, e = bounds[s_i], bounds[s_i + 1]
+            if e <= s:
                 continue
-            j8 = bisect.bisect_right(ct, ct[i] + 8, i)
-            w = rm[i:j8]
-            if w and median(w) > persist:
-                if -6 <= ct[i] - split_on <= 2:
-                    return ct[i]
-                break
-    return split_on
+            a1c, b1c = clip_form(t1, r1, xs[s])
+            a2c, b2c = clip_form(t2, r2, xs[s])
+            if (a1c == 0.0 and b1c == 0.0) or (a2c == 0.0 and b2c == 0.0):
+                continue
+            s12 += (a1c * a2c * (Pt2[e] - Pt2[s])
+                    + (a1c * b2c + a2c * b1c) * (Pt[e] - Pt[s])
+                    + b1c * b2c * (e - s))
+        sphi = sc1 - sc2
+        sphiphi = scc1 - 2 * s12 + scc2
+        sphiy = scy1 - scy2
+        ip = bisect.bisect_left(xs, t2 + r2)
+        spost = float(n - ip)
+        sposty = Py[n] - Py[ip]
+        G = [[float(n), sphi, spost], [sphi, sphiphi, 0.0], [spost, 0.0, spost]]
+        g = [Py[n], sphiy, sposty]
+        beta = _solve_lin(G, g)
+        if beta is None or beta[1] <= 0.05:
+            return None
+        sse = Syy - sum(beta[a] * g[a] for a in range(3))
+        return max(sse, 0.0)
+
+    def bic(sse, p):
+        return n * math.log(max(sse, 1e-12) / n) + p * math.log(max(n, 3))
+
+    by_t1 = {}
+    t1 = ons0 - 25
+    while t1 <= ons0 + 15:
+        best_sc = None
+        for r1 in (0.5, 2.0, 4.0, 7.0):
+            for dt2 in (-4.0, 0.0, 4.0):
+                for r2 in (0.5, 3.0, 6.0):
+                    sse = fit_trap(t1, r1, t2_0 + dt2, r2)
+                    if sse is None:
+                        continue
+                    sc = bic(sse, 5)
+                    if best_sc is None or sc < best_sc:
+                        best_sc = sc
+        if best_sc is not None:
+            by_t1[t1] = best_sc
+        t1 += 0.5
+    if not by_t1:
+        return split_on
+    smin = min(by_t1.values())
+    num = 0.0
+    den = 0.0
+    for t, sc in by_t1.items():
+        w = math.exp(-(sc - smin) / 2.0)
+        if w < 1e-4:
+            continue
+        num += w * t
+        den += w
+    if den <= 0:
+        return split_on
+    on = num / den
+    if abs(on - split_on) > 30:
+        return split_on
+    return on
 
 
 def classify_active(at, av):
